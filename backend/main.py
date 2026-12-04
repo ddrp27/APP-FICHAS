@@ -3,13 +3,12 @@ import sys
 import uuid
 import base64
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Literal
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import openpyxl
 import traceback
-from openpyxl.drawing.image import Image
 from PIL import Image as PILImage
 import io
 import math
@@ -19,6 +18,25 @@ import threading
 import gc
 import shutil
 from dotenv import load_dotenv
+
+try:
+    from backend.xlsm_writer import patch_xlsm, parse_numeric_value, parse_percent_value
+    from backend.template_registry import (
+        SPECIAL_FICHA_SPECS,
+        SPECIAL_TYPES,
+        GARBAGE_VALUES,
+        get_special_template_path,
+        load_special_options,
+    )
+except ImportError:
+    from xlsm_writer import patch_xlsm, parse_numeric_value, parse_percent_value
+    from template_registry import (
+        SPECIAL_FICHA_SPECS,
+        SPECIAL_TYPES,
+        GARBAGE_VALUES,
+        get_special_template_path,
+        load_special_options,
+    )
 
 # Load environment variables
 load_dotenv()
@@ -145,6 +163,46 @@ class TelaContinuo(BaseModel):
 class ContinuoRequest(BaseModel):
     datos_globales: ContinuoGlobal
     telas_seleccionadas: List[TelaContinuo]
+
+# ESPECIALES MODELS (PIEDRAS, PERLA, BORDADO)
+class ItemEspecialRow(BaseModel):
+    material: Optional[str] = ""
+    color: Optional[str] = ""
+    und: Optional[str] = ""
+    hilo: Optional[str] = ""
+    pantone: Optional[str] = ""
+
+class FichaEspecialData(BaseModel):
+    tipo: Literal["PIEDRAS", "PERLA", "BORDADO"]
+    # Cabecera compartida
+    marca: str = ""
+    dis_grafico: str = ""
+    dis_moda: str = ""
+    campana: str = ""
+    anio: str = ""
+    linea: str = ""
+    proceso: str = ""
+    referencia: str = ""
+    codigo_tela: Optional[str] = ""
+    tela_base: Optional[str] = ""
+    tipo_base: Optional[str] = ""
+    pieza: str = ""
+    fecha_ficha: str = ""
+    ruta_proceso_externo: str = ""
+    # Dimensiones y métricas específicas
+    ancho_cm: Optional[str] = ""
+    alto_cm: Optional[str] = ""
+    nombre_insumo: Optional[str] = ""   # PIEDRAS / PERLA
+    puntadas: Optional[str] = ""        # BORDADO
+    ubicacion: Optional[str] = ""
+    observaciones: Optional[str] = ""   # PIEDRAS / PERLA
+    costo: Optional[str] = ""           # PIEDRAS / PERLA (opcional)
+    output_folder: Optional[str] = ""
+    # Imágenes (base64)
+    img_foto_lupa: str
+    img_medidas_ubicacion: str
+    # Tabla inferior (máx. 4 filas: R24..R27)
+    items: List[ItemEspecialRow] = []
 
 class CubrimientoRequest(BaseModel):
     imagen_base64: str
@@ -345,7 +403,22 @@ def get_opciones():
             except Exception as e_c:
                 print(f"Warning reading extra fabrics from Continua template: {e_c}")
 
+        # Limpiar valores basura conocidos (ej. COTTON,BLANCO en campaña)
+        opciones["campana"] = {v for v in opciones["campana"] if v.strip().upper() not in GARBAGE_VALUES}
+
+        # Cargar catálogos de plantillas especiales (Piedras, Perla, Bordado)
+        special_opts = load_special_options(TEMPLATES_DIR)
+        opciones["campana"].update(special_opts.get("campanas_extra", set()))
+        opciones["dis_mod"].update(special_opts.get("dis_mod_extra", set()))
+
         result = {k: sorted(list(v)) for k, v in opciones.items()}
+        result["pieza_especial"] = special_opts["pieza_especial"] or result.get("pieza", [])
+        result["ruta_proceso_externo"] = special_opts["ruta_proceso_externo"]
+        result["procesos_por_tipo"] = special_opts["procesos_por_tipo"]
+        result["hilos_bordado"] = special_opts["hilos_bordado"]
+        result["telas_por_tipo"] = special_opts["telas_por_tipo"]
+        result["insumos_catalogo"] = special_opts["insumos_catalogo"]
+
         CACHED_OPCIONES = result
         gc.collect()
         return result
@@ -400,6 +473,8 @@ def save_base64_image(base64_str: str, folder: str, filename: str, max_dim: int 
             else:
                 if img.mode != "RGB":
                     img = img.convert("RGB")
+                base, _ = os.path.splitext(filepath)
+                filepath = base + ".jpg"
                 img.save(filepath, format="JPEG", quality=85, optimize=True)
     except Exception as e:
         print(f"Image optimization fallback: {e}")
@@ -417,64 +492,53 @@ def generar_ficha_core(data: FichaData) -> tuple[str, str]:
         path_ropero = save_base64_image(data.img_ropero_cad, ficha_folder, "ropero.png")
         path_molde = save_base64_image(data.img_pantallazo_molde, ficha_folder, "molde.png")
 
-        wb = openpyxl.load_workbook(TEMPLATE_LOCALIZADO, keep_vba=True)
-        ws = wb["FICHA"]
-
         MAPEO_FICHA = {
             "marca": "B5", "dis_grafico": "D5", "dis_moda": "H5", "campana": "E3",
             "anio": "G3", "linea": "I3", "proceso": "I4", "tipo_logo": "K5",
             "pieza": "B7", "foil": "K7",
             "referencia": "C3", "tela_base": "B6", "num_piezas": "F7",
             "porc_cubrimiento": "I7", "alta_densi": "B8", "fecha_ficha": "K8",
-            "ancho_cm": "B21", "alto_cm": "B22", "num_estampados": "B23", 
+            "ancho_cm": "B21", "alto_cm": "B22", "num_estampados": "B23",
             "observaciones": "H31"
         }
+        NUMERIC_FIELDS = {"anio", "num_piezas", "ancho_cm", "alto_cm", "num_estampados"}
+        PERCENT_FIELDS = {"porc_cubrimiento"}
 
-        from openpyxl.cell.cell import MergedCell
-        def write_to_cell(sheet, coord, value):
-            cell = sheet[coord]
-            if isinstance(cell, MergedCell):
-                for m_range in sheet.merged_cells.ranges:
-                    if coord in m_range:
-                        sheet.cell(row=m_range.min_row, column=m_range.min_col).value = value
-                        return
-            cell.value = value
-
-        for key, cell in MAPEO_FICHA.items():
+        cell_values = {}
+        for key, coord in MAPEO_FICHA.items():
             if hasattr(data, key):
                 val = getattr(data, key)
-                write_to_cell(ws, cell, val)
-
-        def add_image(ws, path, cell, size=(300, 300)):
-            img = Image(path)
-            with PILImage.open(path) as pil_img:
-                width, height = pil_img.size
-                ratio = min(size[0]/width, size[1]/height)
-                img.width = width * ratio
-                img.height = height * ratio
-            img.anchor = cell
-            ws.add_image(img)
-
-        add_image(ws, path_ropero, "B12", size=(280, 350))
-        add_image(ws, path_molde, "H12", size=(550, 450))
+                if key in NUMERIC_FIELDS:
+                    val = parse_numeric_value(val)
+                elif key in PERCENT_FIELDS:
+                    val = parse_percent_value(val)
+                cell_values[coord] = val
 
         start_row = 30
         for i, color in enumerate(data.colores[:12]):
             row_idx = start_row + i
-            write_to_cell(ws, f"A{row_idx}", color.material)
-            write_to_cell(ws, f"B{row_idx}", color.pantone)
-            write_to_cell(ws, f"C{row_idx}", color.color)
+            cell_values[f"A{row_idx}"] = color.material
+            cell_values[f"B{row_idx}"] = color.pantone
+            cell_values[f"C{row_idx}"] = color.color
+
+        images = [
+            {"path": path_ropero, "cell": "B12", "max_size": (280, 350)},
+            {"path": path_molde, "cell": "H12", "max_size": (550, 450)},
+        ]
 
         clean_ref = "".join(x for x in data.referencia if x.isalnum())
         filename = f"{clean_ref}.xlsm" if clean_ref else "Ficha.xlsm"
         out_dir = data.output_folder if data.output_folder and os.path.isdir(data.output_folder) else OUTPUT_DIR
         out_path = os.path.join(out_dir, filename)
-        
+
         os.makedirs(out_dir, exist_ok=True)
-        wb.save(out_path)
-        wb.close()
-        del wb
-        del ws
+        patch_xlsm(
+            template_path=TEMPLATE_LOCALIZADO,
+            output_path=out_path,
+            sheet_name="FICHA",
+            cell_values=cell_values,
+            images=images,
+        )
 
         return out_path, filename
     finally:
@@ -491,69 +555,155 @@ def generar_continuo_core(req: ContinuoRequest) -> tuple[str, int]:
         "proceso": "C5", "referencia": "D7",
         "observaciones": "A20"
     }
-    
+
     out_root = data.output_folder if data.output_folder and os.path.isdir(data.output_folder) else OUTPUT_DIR
     folder_name = f"Continuo_{data.referencia}"
     folder_path = os.path.join(out_root, folder_name)
     os.makedirs(folder_path, exist_ok=True)
-    
+
     path_pattern = save_base64_image(data.imagen_pattern_base64, folder_path, "pattern_base.png")
 
     try:
-        from openpyxl.cell.cell import MergedCell
-        def write_cell(sheet, coord, val):
-            cell = sheet[coord]
-            if isinstance(cell, MergedCell):
-                for m_range in sheet.merged_cells.ranges:
-                    if coord in m_range:
-                        sheet.cell(row=m_range.min_row, column=m_range.min_col).value = val
-                        return
-            cell.value = val
+        base_values = {coord: getattr(data, key) for key, coord in MAPEO_CELDAS.items()}
+        images = [
+            {"path": path_pattern, "cell": "B11", "max_size": (380, 280)},
+        ]
 
         for tela in telas:
-            wb = openpyxl.load_workbook(TEMPLATE_CONTINUA, keep_vba=True)
-            ws = wb["FICHA"] if "FICHA" in wb.sheetnames else wb.active
-            
-            for key, cell in MAPEO_CELDAS.items():
-                val = getattr(data, key)
-                write_cell(ws, cell, val)
-            
-            write_cell(ws, "H3", tela.nombre_tela)
-            
-            try:
-                img = Image(path_pattern)
-                with PILImage.open(path_pattern) as pil_img:
-                    w, h = pil_img.size
-                    target_w, target_h = 380, 280 
-                    ratio = min(target_w/w, target_h/h)
-                    img.width = w * ratio
-                    img.height = h * ratio
-                ws.add_image(img, "B11")
-            except Exception as img_e:
-                print(f"Error insertando imagen: {img_e}")
-            
+            cell_values = dict(base_values)
+            cell_values["H3"] = tela.nombre_tela
+
             if data.proceso == "SUBLIMACION":
-                for row in range(11, 21): write_cell(ws, f"H{row}", None)
-            else: # ESTAMPACION
+                for row in range(11, 21):
+                    cell_values[f"H{row}"] = None
+            else:  # ESTAMPACION
                 if tela.pantones:
                     for i, p in enumerate(tela.pantones):
-                        if i < 10: write_cell(ws, f"H{11+i}", p)
-            
+                        if i < 10:
+                            cell_values[f"H{11+i}"] = p
+
             safe_tela = "".join(x for x in tela.nombre_tela if x.isalnum())[:30]
             safe_ref = "".join(x for x in data.referencia if x.isalnum())[:20]
             filename = f"F_{safe_ref}_{safe_tela}.xlsm"
-            
             save_path = os.path.join(folder_path, filename)
-            wb.save(save_path)
-            wb.close()
-            del wb
-            del ws
+
+            patch_xlsm(
+                template_path=TEMPLATE_CONTINUA,
+                output_path=save_path,
+                sheet_name="FICHA",
+                cell_values=cell_values,
+                images=images,
+            )
             gc.collect()
-            
+
         return folder_path, len(telas)
     finally:
         if os.path.exists(path_pattern):
             os.remove(path_pattern)
+        gc.collect()
+
+
+def generar_ficha_especial_core(data: FichaEspecialData) -> tuple[str, str]:
+    spec = SPECIAL_FICHA_SPECS[data.tipo]
+    template_path = get_special_template_path(TEMPLATES_DIR, data.tipo)
+    if not os.path.exists(template_path):
+        raise FileNotFoundError(f"Plantilla no encontrada para {data.tipo}: {template_path}")
+
+    ficha_id = str(uuid.uuid4())
+    ficha_folder = os.path.join(UPLOADS_DIR, ficha_id)
+    os.makedirs(ficha_folder, exist_ok=True)
+
+    try:
+        path_lupa = save_base64_image(data.img_foto_lupa, ficha_folder, "foto_lupa.png")
+        path_medidas = save_base64_image(data.img_medidas_ubicacion, ficha_folder, "medidas_ubicacion.png")
+
+        numeric_fields = spec["numeric_fields"]
+        skip_empty = spec.get("optional_skip_if_empty", set())
+
+        cell_values = {}
+        for key, coord in spec["cell_map"].items():
+            val = getattr(data, key, "")
+            if val is None:
+                val = ""
+            if isinstance(val, str):
+                val = val.strip()
+            if key in skip_empty and val == "":
+                continue
+            if key in numeric_fields and val != "":
+                val = parse_numeric_value(val)
+            cell_values[coord] = val
+
+        # Resolución inteligente de TELA (B6) y TIPO DE BASE (I6) sin romper VLOOKUPs
+        opciones = get_opciones()
+        catalogo_telas = opciones.get("telas_por_tipo", {}).get(data.tipo, [])
+        codigos_validos = {t["codigo"] for t in catalogo_telas if t.get("codigo")}
+        nombres_validos = {t["nombre"].upper() for t in catalogo_telas if t.get("nombre")}
+        cod_in = (data.codigo_tela or "").strip()
+        tela_in = (data.tela_base or "").strip()
+        tipo_base_in = (data.tipo_base or "").strip()
+
+        if spec.get("vlookup_tela_from_codigo"):
+            # PIEDRAS / PERLA: B6 e I6 tienen IFERROR(VLOOKUP(J5,'DATOS 2026'!...), "")
+            if not (cod_in and cod_in in codigos_validos):
+                if tela_in:
+                    cell_values["B6"] = tela_in
+                if tipo_base_in:
+                    cell_values["I6"] = tipo_base_in
+        else:
+            # BORDADO: B6 se escribe directamente; I6 tiene IFERROR(VLOOKUP(B6...), VLOOKUP(J5...))
+            found_in_bordado = (
+                (tela_in and tela_in.upper() in nombres_validos)
+                or (cod_in and cod_in in codigos_validos)
+            )
+            if not found_in_bordado and tipo_base_in:
+                cell_values["I6"] = tipo_base_in
+
+        # Tabla inferior (filas 24..27, máx. 4 filas)
+        start_row = spec["table_start_row"]
+        max_rows = spec["table_max_rows"]
+        table_cols = spec["table_cols"]
+        table_num_cols = spec.get("table_numeric_cols", set())
+
+        for i, item in enumerate(data.items[:max_rows]):
+            row_idx = start_row + i
+            for field_name, col_letter in table_cols.items():
+                raw_val = (getattr(item, field_name, "") or "").strip()
+                if field_name in table_num_cols and raw_val != "":
+                    raw_val = parse_numeric_value(raw_val)
+                cell_values[f"{col_letter}{row_idx}"] = raw_val
+
+        img_specs = spec["images"]
+        images = [
+            {
+                "path": path_lupa,
+                "cell": img_specs["img_foto_lupa"]["cell"],
+                "max_size": img_specs["img_foto_lupa"]["max_size"],
+            },
+            {
+                "path": path_medidas,
+                "cell": img_specs["img_medidas_ubicacion"]["cell"],
+                "max_size": img_specs["img_medidas_ubicacion"]["max_size"],
+            },
+        ]
+
+        clean_ref = "".join(x for x in (data.referencia or "") if x.isalnum())
+        suffix = spec["file_suffix"]
+        filename = f"{clean_ref}_{suffix}.xlsm" if clean_ref else f"Ficha_{suffix}.xlsm"
+        out_dir = data.output_folder if data.output_folder and os.path.isdir(data.output_folder) else OUTPUT_DIR
+        out_path = os.path.join(out_dir, filename)
+
+        os.makedirs(out_dir, exist_ok=True)
+        patch_xlsm(
+            template_path=template_path,
+            output_path=out_path,
+            sheet_name=spec["sheet_name"],
+            cell_values=cell_values,
+            images=images,
+        )
+
+        return out_path, filename
+    finally:
+        shutil.rmtree(ficha_folder, ignore_errors=True)
         gc.collect()
 
 
@@ -599,6 +749,11 @@ def task_worker():
                 task["zip_path"] = zip_path
                 task["zip_filename"] = f"{os.path.basename(folder_path)}.zip"
                 task["message"] = f"Generadas {count} fichas."
+            elif task["tipo"] in SPECIAL_TYPES:
+                out_path, filename = generar_ficha_especial_core(task_data)
+                task["estado"] = "completed"
+                task["out_path"] = out_path
+                task["filename"] = filename
         except Exception as e:
             traceback.print_exc()
             task["estado"] = "failed"
@@ -630,6 +785,16 @@ def generar_continuo(req: ContinuoRequest):
     try:
         folder_path, count = generar_continuo_core(req)
         return {"success": True, "message": f"Generadas {count} fichas.", "folder_path": folder_path}
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/generar-especial")
+def generar_especial(data: FichaEspecialData):
+    try:
+        out_path, filename = generar_ficha_especial_core(data)
+        return FileResponse(path=out_path, filename=filename, media_type='application/vnd.ms-excel.sheet.macroEnabled.12')
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
@@ -676,6 +841,26 @@ def generar_continuo_async(req: ContinuoRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/api/generar-especial-async")
+def generar_especial_async(data: FichaEspecialData):
+    try:
+        prune_tasks()
+        task_id = str(uuid.uuid4())
+        TASKS_DB[task_id] = {
+            "id": task_id,
+            "tipo": data.tipo,
+            "referencia": data.referencia,
+            "estado": "queued",
+            "timestamp": datetime.now().isoformat(),
+            "data": data
+        }
+        task_queue.put(task_id)
+        return {"task_id": task_id, "status": "queued"}
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.get("/api/tasks")
 def get_tasks():
     result = []
@@ -704,9 +889,9 @@ def download_task_file(task_id: str):
     if task["estado"] != "completed":
         raise HTTPException(status_code=400, detail="Task is not completed yet")
     
-    if task["tipo"] == "LOCALIZADO":
+    if task["tipo"] == "LOCALIZADO" or task["tipo"] in SPECIAL_TYPES:
         out_path = task.get("out_path")
-        filename = task.get("filename", "Ficha.xlsm")
+        filename = task.get("filename", f"Ficha_{task['tipo']}.xlsm")
         media_type = 'application/vnd.ms-excel.sheet.macroEnabled.12'
     elif task["tipo"] == "CONTINUO":
         out_path = task.get("zip_path")

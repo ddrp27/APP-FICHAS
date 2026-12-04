@@ -1,17 +1,21 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import {
-  ChevronRight, Box, Grid3X3,
+  ChevronRight, Box, Grid3X3, Gem, CircleDot, Scissors,
   ListTodo, ChevronDown, ChevronUp, Loader2,
   Check, AlertCircle, Download, Clock
 } from 'lucide-react';
 import Localizado from './components/Localizado';
 import Continuo from './components/Continuo';
+import FichaEspecial from './components/FichaEspecial';
+import { FICHAS_ESPECIALES_CONFIG } from './config/fichasConfig';
+
+const SPECIAL_MODES = ['PIEDRAS', 'PERLA', 'BORDADO'];
 
 const API_BASE = import.meta.env.DEV ? 'http://localhost:8000/api' : '/api';
 
 export default function App() {
-  const [mode, setMode] = useState(null); // 'LOCALIZADO' | 'CONTINUO'
+  const [mode, setMode] = useState(null); // 'LOCALIZADO' | 'CONTINUO' | 'PIEDRAS' | 'PERLA' | 'BORDADO'
   const [opciones, setOpciones] = useState({});
   const [loading, setLoading] = useState(true);
 
@@ -49,7 +53,7 @@ export default function App() {
       if (task) {
         if (task.estado === 'completed') {
           setActiveTaskIds(prev => prev.filter(tid => tid !== id));
-          descargarFicha(task.id, task.referencia, task.tipo);
+          descargarFicha(task.id, task.referencia, task.tipo, task.filename);
         } else if (task.estado === 'failed') {
           setActiveTaskIds(prev => prev.filter(tid => tid !== id));
         }
@@ -82,14 +86,23 @@ export default function App() {
     setQueuePanelOpen(true);
   };
 
-  const descargarFicha = (taskId, referencia, tipo) => {
+  const descargarFicha = (taskId, referencia, tipo, filename) => {
     const link = document.createElement('a');
     link.href = `${API_BASE}/tasks/${taskId}/download`;
     const ext = tipo === 'CONTINUO' ? 'zip' : 'xlsm';
-    link.setAttribute('download', `${referencia || 'Ficha'}.${ext}`);
+    const fallbackName = SPECIAL_MODES.includes(tipo)
+      ? `${referencia || 'Ficha'}_${tipo}.${ext}`
+      : `${referencia || 'Ficha'}.${ext}`;
+    link.setAttribute('download', filename || fallbackName);
     document.body.appendChild(link);
     link.click();
     link.remove();
+  };
+
+  const getBadgeClass = (tipo) => {
+    if (tipo === 'LOCALIZADO') return '';
+    if (tipo === 'CONTINUO') return 'badge-hashtag-amber';
+    return FICHAS_ESPECIALES_CONFIG[tipo]?.badgeClass || 'badge-hashtag-neutral';
   };
 
   if (loading) {
@@ -127,10 +140,21 @@ export default function App() {
               isLocal={isLocal}
             />
           </div>
-        ) : (
+        ) : SPECIAL_MODES.includes(mode) ? (
           <div className="w-full max-w-4xl slide-up">
+            <FichaEspecial
+              key={mode}
+              tipo={mode}
+              opciones={opciones}
+              onBack={() => setMode(null)}
+              onQueueTask={addActiveTask}
+              isLocal={isLocal}
+            />
+          </div>
+        ) : (
+          <div className="w-full max-w-5xl slide-up">
             {/* Editorial Welcome Hero Card */}
-            <div className="bg-[#ffffff] border border-[#e2e8f0] rounded-[20px] p-8 md:p-10 shadow-[0_4px_16px_-2px_rgba(15,23,42,0.06)] mb-6 text-center">
+            <div className="bg-[#ffffff] border border-[#e2e8f0] rounded-[20px] p-8 md:p-10 shadow-[0_4px_16px_-2px_rgba(15,23,42,0.06)] mb-7 text-center">
               <div className="block mb-2">
                 <span className="eyebrow-editorial">EQUIPO AG LAB</span>
               </div>
@@ -140,12 +164,15 @@ export default function App() {
               </h1>
 
               <p className="text-[#475569] text-[13.5px] max-w-lg mx-auto font-normal leading-relaxed m-0">
-                Selecciona el flujo de trabajo para construir y exportar tu nueva ficha técnica de estampación.
+                Selecciona el flujo de trabajo para construir y exportar tu nueva ficha técnica de estampación, apliques o bordado.
               </p>
             </div>
 
-            {/* Workflow Selection Cards */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            {/* Bloque 1: Estampación */}
+            <div className="mb-3 flex items-center gap-2">
+              <span className="eyebrow-muted">ESTAMPACIÓN</span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
               {/* Option 1: Estampado Localizado */}
               <button
                 type="button"
@@ -205,6 +232,54 @@ export default function App() {
                   </span>
                 </div>
               </button>
+            </div>
+
+            {/* Bloque 2: Apliques y Bordado */}
+            <div className="mb-3 flex items-center gap-2">
+              <span className="eyebrow-muted">APLIQUES Y BORDADO</span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              {[
+                { key: 'PIEDRAS', icon: <Gem className="w-5 h-5 text-white" /> },
+                { key: 'PERLA', icon: <CircleDot className="w-5 h-5 text-white" /> },
+                { key: 'BORDADO', icon: <Scissors className="w-5 h-5 text-white" /> },
+              ].map(({ key, icon }) => {
+                const c = FICHAS_ESPECIALES_CONFIG[key];
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setMode(key)}
+                    className="workflow-card-editorial group"
+                    style={{ '--card-accent': c.accentColor }}
+                  >
+                    <div>
+                      <div className="mb-4 flex items-center justify-between">
+                        <div className="avatar-editorial-black group-hover:bg-[#4f46e5] transition-colors">
+                          {icon}
+                        </div>
+                        <span className={`badge-hashtag ${c.badgeClass}`} style={{ fontSize: '10px' }}>
+                          #{c.tipo}
+                        </span>
+                      </div>
+
+                      <h2 className="text-xl font-extrabold text-[#000000] tracking-[-0.4px] mb-2">
+                        {c.shortTitle}
+                      </h2>
+                      <p className="text-[#475569] text-[12.5px] leading-relaxed mb-5">
+                        {c.subtitle}
+                      </p>
+                    </div>
+
+                    <div className="pt-4 border-t border-[#f1f5f9] flex items-center justify-end">
+                      <span className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#000000] text-white text-xs font-bold group-hover:bg-[#4f46e5] transition-colors">
+                        <span>+ Crear Ficha</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
 
             {/* Official Logos Showcase (Moved to Bottom Center) */}
@@ -292,9 +367,7 @@ export default function App() {
                         <div>
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span
-                              className={`badge-hashtag ${
-                                task.tipo === 'LOCALIZADO' ? '' : 'badge-hashtag-amber'
-                              }`}
+                              className={`badge-hashtag ${getBadgeClass(task.tipo)}`}
                               style={{ fontSize: '10px', padding: '1.5px 7px' }}
                             >
                               #{task.tipo}
@@ -306,7 +379,7 @@ export default function App() {
 
                           {/* Info Message */}
                           <p className="text-[11px] text-[#475569] font-medium mt-1 m-0">
-                            {isCompleted && task.tipo === 'LOCALIZADO' && "Ficha lista para descarga."}
+                            {isCompleted && task.tipo !== 'CONTINUO' && (task.filename ? `${task.filename} lista para descarga.` : "Ficha lista para descarga.")}
                             {isCompleted && task.tipo === 'CONTINUO' && (task.message ? `${task.message} Lista para descarga.` : "Fichas generadas y listas para descarga.")}
                             {task.estado === 'queued' && "Esperando en cola..."}
                             {task.estado === 'processing' && "Procesando Excel e imágenes..."}
@@ -324,9 +397,9 @@ export default function App() {
                               <Check className="w-4 h-4 text-[#059669]" />
                               <button
                                 type="button"
-                                onClick={() => descargarFicha(task.id, task.referencia, task.tipo)}
+                                onClick={() => descargarFicha(task.id, task.referencia, task.tipo, task.filename)}
                                 className="p-1.5 bg-[#ecfdf5] hover:bg-[#d1fae5] border border-[#a7f3d0] rounded-lg text-[#059669] transition-colors cursor-pointer"
-                                title={task.tipo === 'LOCALIZADO' ? "Descargar Ficha" : "Descargar ZIP"}
+                                title={task.tipo === 'CONTINUO' ? "Descargar ZIP" : "Descargar Ficha"}
                               >
                                 <Download className="w-3.5 h-3.5" />
                               </button>
